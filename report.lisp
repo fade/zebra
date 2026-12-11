@@ -67,7 +67,7 @@
   (when (eql :unknown (status result))
     (handler-case
         (call-next-method)
-      (error (err)
+      (evaluation-failure (err)
         (declare (ignore err))
         (setf (status result) :failed)))))
 
@@ -104,7 +104,7 @@
         (maybe-do-not-silence-errors
           (handler-case
               (call-next-method)
-            (error (err)
+            (evaluation-failure (err)
               (warn "Unhandled error when evaluating ~a:~%  ~a~%"
                     (or (ignore-errors (format-result result :oneline))
                         result)
@@ -117,14 +117,14 @@
   (maybe-do-not-silence-errors
     (handler-case
         (call-next-method)
-      (error (err)
+      (evaluation-failure (err)
         (setf (value result) (if (typep result 'multiple-value-result) (list err) err))
         (setf (status result) :failed)))))
 
 (defmethod eval-in-context ((report plain) (result finishing-result))
   (handler-case
       (call-next-method)
-    (error ())))
+    (evaluation-failure ())))
 
 (defmethod eval-in-context ((report plain) (result result))
   (let ((*level* (1+ *level*)))

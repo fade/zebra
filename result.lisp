@@ -48,6 +48,13 @@
     (multiple-value-prog1
         (let ((start (get-internal-real-time)))
           (unwind-protect
+               ;; Handles the test's own time limit and no other condition. Under
+               ;; *ABORT-ON-TIMEOUT-P* the innermost result running when the limit
+               ;; fires, a check or the test result itself, handles it here and
+               ;; completes as passed, and the test result then fails for exceeding
+               ;; the limit. Where TIMEOUT is an ERROR, PLAIN's handlers on checks
+               ;; run first and fail the check instead. Any other timeout is left to
+               ;; the report.
                (handler-case (call-next-method)
                  (timeout ()))
             (setf (duration result) (/ (- (get-internal-real-time) start)

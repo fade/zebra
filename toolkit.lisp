@@ -39,8 +39,14 @@
             (:invert (map 'string (lambda (c) (if (upper-case-p c) (char-downcase c) (char-upcase c))) string)))
           package))
 
+;; Signalled by WITH-TIMEOUT when a test runs over its own time limit, and by nothing
+;; else. A timeout from the code under test, such as a stream read that times out or
+;; a limit the test sets on itself, is a different condition and fails that code as
+;; an error would. On SBCL this is a subtype of SB-EXT:TIMEOUT, so a handler for
+;; SB-EXT:TIMEOUT in a test body also handles the test's own time limit.
 #+sbcl
-(deftype timeout () 'sb-ext:timeout)
+(define-condition timeout (sb-ext:timeout) ())
+
 #-sbcl
 (define-condition timeout (error) ())
 
@@ -51,12 +57,35 @@
   #+(or allegro cmucl)
   `(mp:with-timeout (,timeout (error 'timeout))
      ,@body)
+  ;; SB-EXT:WITH-TIMEOUT signals SB-EXT:TIMEOUT, which the code under test can signal
+  ;; too, so the timer is set up here to signal TIMEOUT instead.
   #+sbcl
-  `(sb-ext:with-timeout ,timeout
-     ,@body)
+  (let ((seconds (gensym "SECONDS"))
+        (timer (gensym "TIMER"))
+        (thunk (gensym "THUNK")))
+    `(flet ((,thunk () ,@body))
+       (let ((,seconds ,timeout))
+         (if (plusp ,seconds)
+             (let ((,timer (sb-ext:make-timer
+                            (lambda () (error 'timeout :seconds ,seconds)))))
+               (sb-ext:schedule-timer ,timer ,seconds)
+               (unwind-protect (,thunk)
+                 (sb-ext:unschedule-timer ,timer)))
+             (,thunk)))))
   #-(or allegro (and clisp mt) cmucl sbcl)
   `(progn
      ,@body))
+
+;; The conditions a report records as a failure of the form that signalled them. On
+;; SBCL a timeout is a SERIOUS-CONDITION and not an ERROR, so one from the code under
+;; test is named here to fail that code instead of reaching the debugger. TIMEOUT has
+;; to stay out of this type on SBCL: PLAIN handles this type in its primary methods on
+;; VALUE-RESULT and FINISHING-RESULT, which run inside the result's own handler for
+;; TIMEOUT, and would otherwise fail the check the time limit interrupts. On other
+;; implementations TIMEOUT is an ERROR and is in this type.
+(deftype evaluation-failure ()
+  #+sbcl '(and (or error sb-ext:timeout) (not timeout))
+  #-sbcl 'error)
 
 (define-condition test-skipped ()
   ((restart :initarg :restart :initform NIL :reader skip-restart))
