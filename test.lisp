@@ -213,9 +213,11 @@
   ;; runs the children.
   (restart-case
       (if (and *abort-on-timeout-p* (time-limit test))
-          (with-timeout (time-limit test)
-            (loop for test in (tests test)
-                  do (funcall test)))
+          (let ((result (result-for-testable test context)))
+            (with-timeout ((time-limit test)
+                           (setf (time-limit-reached-p result) T))
+              (loop for test in (tests test)
+                    do (funcall test))))
           (loop for test in (tests test)
                 do (funcall test)))
     (skip-test ()

@@ -35,7 +35,13 @@
    #:failing-dependency
    #:stood-down-by-a-failing-dependency
    #:passing-dependency
-   #:run-after-a-passing-dependency))
+   #:run-after-a-passing-dependency
+   #:io-timeout-in-the-body
+   #:io-timeout-in-a-check
+   #:with-timeout-in-the-body
+   #:deadline-in-the-body
+   #:slow-body-under-a-time-limit
+   #:slow-check-under-a-time-limit))
 
 (in-package #:zebra.test.subject)
 
@@ -174,6 +180,54 @@
   :depends-on (passing-dependency)
   (true T))
 
+;; Timeouts that are not the test's own time limit. Each is an ordinary failure of
+;; the form that signalled it, and none of them may pass the test or end the run.
+
+;; A stream that gave up waiting, as a socket read with a timeout does.
+#+sbcl
+(define-test io-timeout-in-the-body
+  (push :before *ran*)
+  (error 'sb-sys:io-timeout :stream (make-string-input-stream "") :direction :input :seconds 1)
+  (push :after *ran*)
+  (true NIL))
+
+;; The same timeout inside a check, where the check is the innermost result.
+#+sbcl
+(define-test io-timeout-in-a-check
+  (true (error 'sb-sys:io-timeout :stream (make-string-input-stream "") :direction :input :seconds 1))
+  (push :after *ran*))
+
+;; A time limit the body sets on itself. The condition is a SERIOUS-CONDITION, not
+;; an ERROR.
+#+sbcl
+(define-test with-timeout-in-the-body
+  (push :before *ran*)
+  (sb-ext:with-timeout 0.05 (sleep 1))
+  (push :after *ran*))
+
+;; A deadline the body sets on a blocking wait.
+#+sbcl
+(define-test deadline-in-the-body
+  (push :before *ran*)
+  (sb-sys:with-deadline (:seconds 0.05)
+    (sb-thread:wait-on-semaphore (sb-thread:make-semaphore)))
+  (push :after *ran*))
+
+;; Control for the timeouts above: the test's own time limit. With
+;; *ABORT-ON-TIMEOUT-P* the limit stops the body, and either way the test fails for
+;; running over it.
+(define-test slow-body-under-a-time-limit
+  :time-limit 0.05
+  (push :before *ran*)
+  (sleep 0.3)
+  (push :after *ran*))
+
+;; The test's own time limit, running out inside a check rather than between forms.
+(define-test slow-check-under-a-time-limit
+  :time-limit 0.05
+  (true (progn (sleep 0.3) T))
+  (push :after *ran*))
+
 (defpackage #:zebra.test
   (:use #:cl #:zebra #:zebra.test.subject))
 
@@ -240,6 +294,48 @@ subject's output does not land in the surrounding run's."
   (let ((start (search label summary)))
     (when start
       (parse-integer summary :start (+ start (length label)) :junk-allowed T))))
+
+(defun run-subject-under (name report)
+  "Run the named subject on its own under the report class REPORT. Return three
+values:
+
+  1. the subject's markers in evaluation order;
+  2. the report;
+  3. any condition that left the report unhandled.
+
+The bindings are as in RUN-SUBJECT, and a PLAIN report writes to a stream that
+discards its output.
+
+A condition that leaves the report would otherwise reach the debugger and stop the
+surrounding run, so it is caught here and returned, and the report is then NIL."
+  (let ((*ran* ())
+        (*parent* NIL)
+        (*context* NIL)
+        (escaped NIL)
+        (result NIL))
+    (handler-case
+        (setf result (apply #'test name :report report
+                            (when (subtypep report 'plain)
+                              (list :stream (make-broadcast-stream)))))
+      (serious-condition (condition)
+        (setf escaped condition)))
+    (values (reverse *ran*) result escaped)))
+
+(defun subject-outcome (name report)
+  "Run the named subject as RUN-SUBJECT-UNDER does. Return four values:
+
+  1. the status of the subject's own result;
+  2. the description of the subject's own result;
+  3. the subject's markers in evaluation order;
+  4. any condition that left the report unhandled.
+
+The status and the description are NIL when the report produced no result."
+  (multiple-value-bind (markers result escaped) (run-subject-under name report)
+    (let ((subject (and result (subject-result result))))
+      (values (and subject (status subject))
+              (and subject (description subject))
+              markers
+              escaped))))
 
 (define-test control-a-plain-body-runs-to-the-end
   (is equal '(:before :after) (markers 'plain-body)))
@@ -374,3 +470,95 @@ subject's output does not land in the surrounding run's."
 
 (define-test control-a-finish-that-completes-passes
   (is eql :passed (finishing-status 'finish-that-completes)))
+
+;; A timeout the body did not ask the framework for is a failure of the form that
+;; signalled it, under every report, as any error in the body is. It must neither
+;; pass the test nor leave the report for the debugger.
+
+#+sbcl
+(define-test an-io-timeout-in-the-body-fails-the-test
+  (dolist (report '(quiet plain))
+    (multiple-value-bind (status description markers escaped)
+        (subject-outcome 'io-timeout-in-the-body report)
+      (declare (ignore description))
+      (false escaped)
+      (is equal '(:before) markers)
+      (is eql :failed status))))
+
+#+sbcl
+(define-test an-io-timeout-in-the-body-is-recorded-as-the-failure
+  (true (search "I/O timeout" (nth-value 1 (subject-outcome 'io-timeout-in-the-body 'plain)))))
+
+#+sbcl
+(define-test an-io-timeout-in-a-check-fails-the-check
+  (dolist (report '(quiet plain))
+    (multiple-value-bind (markers result escaped) (run-subject-under 'io-timeout-in-a-check report)
+      (false escaped)
+      (is equal '(:after) markers)
+      (let ((check (and result (first (assertion-results result)))))
+        (is eql :failed (and check (status check)))
+        (when (eql report 'plain)
+          (of-type sb-sys:io-timeout (and check (slot-boundp check 'value) (value check))))))))
+
+#+sbcl
+(define-test a-timeout-the-body-sets-fails-the-test
+  (dolist (report '(quiet plain))
+    (multiple-value-bind (status description markers escaped)
+        (subject-outcome 'with-timeout-in-the-body report)
+      (false escaped)
+      (is equal '(:before) markers)
+      (is eql :failed status)
+      (when (eql report 'plain)
+        (true (search "Timeout occurred" description))))))
+
+#+sbcl
+(define-test a-deadline-the-body-sets-fails-the-test
+  (dolist (report '(quiet plain))
+    (multiple-value-bind (status description markers escaped)
+        (subject-outcome 'deadline-in-the-body report)
+      (false escaped)
+      (is equal '(:before) markers)
+      (is eql :failed status)
+      (when (eql report 'plain)
+        (true (search "deadline was reached" description))))))
+
+;; Controls. The test's own time limit is told apart from the timeouts above, and it
+;; still fails the test with the description that names the limit.
+
+(define-test control-a-time-limit-that-aborts-the-body-fails-the-test
+  (let ((*abort-on-timeout-p* T))
+    (dolist (report '(quiet plain))
+      (multiple-value-bind (status description markers escaped)
+          (subject-outcome 'slow-body-under-a-time-limit report)
+        (false escaped)
+        (is equal '(:before) markers)
+        (is eql :failed status)
+        (is eql 0 (search "The limit of" description))))))
+
+(define-test control-a-time-limit-without-aborting-fails-on-duration
+  (let ((*abort-on-timeout-p* NIL))
+    (dolist (report '(quiet plain))
+      (multiple-value-bind (status description markers escaped)
+          (subject-outcome 'slow-body-under-a-time-limit report)
+        (false escaped)
+        (is equal '(:before :after) markers)
+        (is eql :failed status)
+        (is eql 0 (search "The limit of" description))))))
+
+;; On SBCL the check that the limit interrupts is handled by the result's own handler
+;; under every report: the check completes as passed, the rest of the body runs, and
+;; the test fails for exceeding the limit. On other implementations the limit is an
+;; ERROR, and a PLAIN report fails the check instead.
+#+sbcl
+(define-test control-a-time-limit-inside-a-check-fails-the-test-and-not-the-check
+  (let ((*abort-on-timeout-p* T))
+    (dolist (report '(quiet plain))
+      (multiple-value-bind (markers result escaped)
+          (run-subject-under 'slow-check-under-a-time-limit report)
+        (false escaped)
+        (is equal '(:after) markers)
+        (let ((subject (and result (subject-result result)))
+              (check (and result (first (assertion-results result)))))
+          (is eql :passed (and check (status check)))
+          (is eql :failed (and subject (status subject)))
+          (is eql 0 (search "The limit of" (and subject (description subject)))))))))
