@@ -285,7 +285,8 @@
   (funcall (body result)))
 
 (defclass test-result (parent-result)
-  ())
+  ;; Set when the test's own time limit aborts its body.
+  ((time-limit-reached-p :initform NIL :accessor time-limit-reached-p)))
 
 (defmethod format-result ((result test-result) (type (eql :oneline)))
   (let ((name (name (expression result))))
@@ -307,9 +308,13 @@
   (multiple-value-prog1
       (call-next-method)
     (let ((test (expression result)))
+      ;; A body the limit aborted did not finish, so the test fails whatever the
+      ;; measured duration: the limit can fire at the very tick the duration
+      ;; reaches it, which the comparison alone does not count as exceeding it.
       (when (and (time-limit test)
-                 (< (time-limit test)
-                    (duration result)))
+                 (or (time-limit-reached-p result)
+                     (< (time-limit test)
+                        (duration result))))
         (setf (description result)
               (format NIL "The limit of ~fs was exceeded as the test took ~fs to run."
                       (time-limit test) (duration result)))

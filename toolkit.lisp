@@ -50,31 +50,39 @@
 #-sbcl
 (define-condition timeout (error) ())
 
-(defmacro with-timeout (timeout &body body)
-  #+(and clisp mt)
-  `(mt:with-timeout (,timeout (error 'timeout))
-     ,@body)
-  #+(or allegro cmucl)
-  `(mp:with-timeout (,timeout (error 'timeout))
-     ,@body)
-  ;; SB-EXT:WITH-TIMEOUT signals SB-EXT:TIMEOUT, which the code under test can signal
-  ;; too, so the timer is set up here to signal TIMEOUT instead.
-  #+sbcl
+(defmacro with-timeout ((timeout &body on-timeout) &body body)
+  ;; Evaluates BODY with a limit of TIMEOUT seconds. At the limit, ON-TIMEOUT is
+  ;; evaluated and then TIMEOUT is signalled, so whatever ON-TIMEOUT records holds
+  ;; whichever handler later takes the condition. SB-EXT:WITH-TIMEOUT signals
+  ;; SB-EXT:TIMEOUT, which the code under test can signal too, so on SBCL the timer
+  ;; is set up here instead.
   (let ((seconds (gensym "SECONDS"))
+        (expire (gensym "EXPIRE"))
         (timer (gensym "TIMER"))
         (thunk (gensym "THUNK")))
-    `(flet ((,thunk () ,@body))
-       (let ((,seconds ,timeout))
-         (if (plusp ,seconds)
-             (let ((,timer (sb-ext:make-timer
-                            (lambda () (error 'timeout :seconds ,seconds)))))
-               (sb-ext:schedule-timer ,timer ,seconds)
-               (unwind-protect (,thunk)
-                 (sb-ext:unschedule-timer ,timer)))
-             (,thunk)))))
-  #-(or allegro (and clisp mt) cmucl sbcl)
-  `(progn
-     ,@body))
+    (declare (ignorable timer thunk))
+    `(let ((,seconds ,timeout))
+       (flet ((,expire ()
+                ,@on-timeout
+                (error 'timeout #+sbcl :seconds #+sbcl ,seconds)))
+         (declare (ignorable #',expire))
+         #+(and clisp mt)
+         (mt:with-timeout (,seconds (,expire))
+           ,@body)
+         #+(or allegro cmucl)
+         (mp:with-timeout (,seconds (,expire))
+           ,@body)
+         #+sbcl
+         (flet ((,thunk () ,@body))
+           (if (plusp ,seconds)
+               (let ((,timer (sb-ext:make-timer #',expire)))
+                 (sb-ext:schedule-timer ,timer ,seconds)
+                 (unwind-protect (,thunk)
+                   (sb-ext:unschedule-timer ,timer)))
+               (,thunk)))
+         #-(or allegro (and clisp mt) cmucl sbcl)
+         (progn
+           ,@body)))))
 
 ;; The conditions a report records as a failure of the form that signalled them. On
 ;; SBCL a timeout is a SERIOUS-CONDITION and not an ERROR, so one from the code under
